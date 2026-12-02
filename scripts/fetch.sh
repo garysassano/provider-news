@@ -68,7 +68,8 @@ def extract_links:
   | unique;
 
 def norm_url:
-  sub("^http://"; "https://")
+  gsub(" "; "%20")
+  | sub("^http://"; "https://")
   | sub("^https://blog\\.github\\.com/changelog/"; "https://github.blog/changelog/");
 JQ
 
