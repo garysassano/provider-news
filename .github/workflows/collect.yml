@@ -1,0 +1,114 @@
+name: Collect
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Source to collect (all, aws-whats-new, cloudflare-changelog, github-changelog)
+        type: choice
+        default: all
+        options:
+          - all
+          - aws-whats-new
+          - cloudflare-changelog
+          - github-changelog
+      backfill:
+        description: Read full upstream history for the selected source(s)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collect
+
+jobs:
+  collect:
+    name: Collect
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch sources
+        id: fetch
+        env:
+          TARGET: ${{ inputs.source || 'all' }}
+          BACKFILL: ${{ inputs.backfill == true && '--backfill' || '' }}
+        run: |
+          set +e
+          if [[ "$TARGET" == "all" ]]; then
+            sources=(aws-whats-new cloudflare-changelog github-changelog)
+          else
+            sources=("$TARGET")
+          fi
+          failed=()
+          : >"$RUNNER_TEMP/summary.txt"
+          for src in "${sources[@]}"; do
+            echo "::group::$src"
+            if scripts/fetch.sh "$src" ${BACKFILL:+"$BACKFILL"} | tee -a "$RUNNER_TEMP/summary.txt"; then
+              echo "OK: $src"
+            else
+              echo "::error::Failed to collect $src"
+              failed+=("$src")
+            fi
+            echo "::endgroup::"
+          done
+          echo "failed=${failed[*]}" >>"$GITHUB_OUTPUT"
+
+      - name: Commit changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t changed < <(git status --porcelain -- data | awk '{print $2}')
+          if [[ "${#changed[@]}" -eq 0 ]]; then
+            echo "No archive changes"
+            exit 0
+          fi
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          : >"$tmp/additions.jsonl"
+          for f in "${changed[@]}"; do
+            base64 -w0 "$f" >"$tmp/b64.txt"
+            jq -cn --arg path "$f" --rawfile contents "$tmp/b64.txt" \
+              '{path: $path, contents: $contents}' >>"$tmp/additions.jsonl"
+          done
+
+          sources_changed=$(printf '%s\n' "${changed[@]}" | cut -d/ -f2 | sort -u)
+          scope=""
+          if [[ "$(wc -l <<<"$sources_changed")" -eq 1 ]]; then
+            scope="($sources_changed)"
+          fi
+          headline="chore$scope: update raw archive ($(date -u +%Y-%m-%d))"
+
+          jq -s \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg branch "$GITHUB_REF_NAME" \
+            --arg head "$GITHUB_SHA" \
+            --arg headline "$headline" \
+            --rawfile body "$RUNNER_TEMP/summary.txt" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { url } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                expectedHeadOid: $head,
+                message: {headline: $headline, body: $body},
+                fileChanges: {additions: .}
+              }}
+            }' "$tmp/additions.jsonl" >"$tmp/payload.json"
+
+          gh api graphql --input "$tmp/payload.json" --jq '.data.createCommitOnBranch.commit.url'
+
+      - name: Fail if any source failed
+        if: steps.fetch.outputs.failed != ''
+        run: |
+          echo "::error::One or more sources failed: ${{ steps.fetch.outputs.failed }}"
+          exit 1
