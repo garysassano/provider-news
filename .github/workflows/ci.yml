@@ -20,18 +20,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: biomejs/setup-biome@v2
+      - name: Setup tools
+        uses: jdx/mise-action@v5
         with:
-          version: 2.6.9
+          mise_toml: |
+            [tools]
+            biome = "2.6.9"
+            # Maintained fork: rhysd/actionlint stalled at 1.7.12, without parallel steps.
+            "github:kjanat/actionlint" = "1.17.1"
       - name: Biome
         run: biome check .
       - name: ShellCheck
         run: shellcheck scripts/*.sh
       - name: actionlint
-        run: |
-          if ! command -v actionlint >/dev/null 2>&1; then
-            bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-            ./actionlint
-          else
-            actionlint
-          fi
+        run: actionlint
