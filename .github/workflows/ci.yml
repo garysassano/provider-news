@@ -25,7 +25,7 @@ jobs:
         with:
           mise_toml: |
             [tools]
-            biome = "2.6.9"
+            biome = "2.6.10"
             # Maintained fork: rhysd/actionlint stalled at 1.7.12, without parallel steps.
             "github:kjanat/actionlint" = "1.17.1"
       - name: Biome

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: Source to collect (all, aws-whats-new, cloudflare-changelog, github-changelog)
+        description: Source to collect
         type: choice
         default: all
         options:
@@ -14,6 +14,15 @@ on:
           - aws-whats-new
           - cloudflare-changelog
           - github-changelog
+          - runs-on-releases
+          - runs-on-action-releases
+          - rust-releases
+          - cargo-changelog
+          - rustup-changelog
+          - rust-blog
+          - svelte-blog
+          - svelte-releases
+          - sveltekit-releases
       backfill:
         description: Read full upstream history for the selected source(s)
         type: boolean
@@ -39,12 +48,13 @@ jobs:
       - name: Fetch sources
         id: fetch
         env:
+          GH_TOKEN: ${{ github.token }}
           TARGET: ${{ inputs.source || 'all' }}
           BACKFILL: ${{ inputs.backfill == true && '--backfill' || '' }}
         run: |
           set +e
           if [[ "$TARGET" == "all" ]]; then
-            sources=(aws-whats-new cloudflare-changelog github-changelog)
+            sources=(aws-whats-new cloudflare-changelog github-changelog runs-on-releases runs-on-action-releases rust-releases cargo-changelog rustup-changelog rust-blog svelte-blog svelte-releases sveltekit-releases)
           else
             sources=("$TARGET")
           fi
