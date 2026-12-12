@@ -5,7 +5,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-db="${1:-$root/provider-news.sqlite}"
+db="${1:-$root/news-archive.sqlite}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 

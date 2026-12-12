@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Collects raw announcements from AWS What's New, Cloudflare Changelog and
-# GitHub Changelog into data/<source>/<YYYY>.jsonl.
+# Collects raw announcements and releases from cloud providers, developer
+# platforms, CI runners and language toolchains into data/<source>/<YYYY>.jsonl.
 #
-#   scripts/fetch.sh <all|aws-whats-new|cloudflare-changelog|github-changelog> [--backfill]
+#   scripts/fetch.sh <all|aws-whats-new|cloudflare-changelog|github-changelog|runs-on-releases|runs-on-action-releases|rust-releases|cargo-changelog|rustup-changelog|rust-blog|svelte-blog|svelte-releases|sveltekit-releases> [--backfill]
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-target="${1:?usage: fetch.sh <all|aws-whats-new|cloudflare-changelog|github-changelog> [--backfill]}"
+target="${1:?usage: fetch.sh <all|aws-whats-new|cloudflare-changelog|github-changelog|runs-on-releases|runs-on-action-releases|rust-releases|cargo-changelog|rustup-changelog|rust-blog|svelte-blog|svelte-releases|sveltekit-releases> [--backfill]}"
 backfill="${2:-}"
 if [[ -n "$backfill" && "$backfill" != "--backfill" ]]; then
   echo "unknown flag: $backfill" >&2
   exit 2
 fi
 
-ua='provider-news/1.0 (+https://github.com/garysassano/provider-news)'
+ua='news-archive/1.0 (+https://github.com/garysassano/news-archive)'
 year_now="$(date -u +%Y)"
 month_now="$(date -u +%m)"
 day_now="$(date -u +%d)"
@@ -25,6 +25,23 @@ curl_get() {
     --retry 3 --retry-delay 5 --retry-all-errors \
     --connect-timeout 15 --max-time 60 \
     -A "$ua" "$@"
+}
+
+gh_api_get() {
+  local url="$1"
+  local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+  if [[ -n "$token" ]]; then
+    curl_get \
+      -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      -H "Authorization: Bearer $token" \
+      "$url"
+  else
+    curl_get \
+      -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      "$url"
+  fi
 }
 
 # Shared jq library for decoding HTML entities, stripping markup, and extracting
@@ -61,6 +78,11 @@ def clean_text:
   | gsub("\\s+"; " ")
   | gsub("^ | $"; "");
 
+def clean_markdown:
+  gsub("<!--[^-]*-->"; " ")
+  | gsub("</?(?:a|br|p|div|span|details|summary|img|hr)\\b[^>]*>"; " "; "i")
+  | clean_text;
+
 def extract_links:
   [scan("https?://[^\"'<>\\s\\)]+")
     | sub("[.,;:\\]]+$"; "")
@@ -75,7 +97,8 @@ JQ
 
 # Merges incoming normalized records (JSONL in $2) into data/$1/<YYYY>.jsonl,
 # sorted ascending by (date, id). Preserves existing non-empty text/links if an
-# incoming record has empty text.
+# incoming record has empty text, and preserves richer tags when incoming tags
+# are a subset.
 merge_source() {
   local source="$1"
   local incoming="$2"
@@ -101,14 +124,13 @@ merge_source() {
     if [[ -f "$existing" ]]; then
       jq -cs '
         def merge_rec($old; $new):
-          if ($new.text == "" and $old.text != "") then
-            $new + {text: $old.text, links: (if ($new.links | length) == 0 then $old.links else $new.links end)}
-          else
-            $new
-          end;
+          ($new + {
+            tags: (if (($old.tags | length) > ($new.tags | length)) then (($old.tags + $new.tags) | unique) else $new.tags end),
+            text: (if ($new.text == "" and $old.text != "") then $old.text else $new.text end),
+            links: (if ($new.text == "" and ($new.links | length) == 0) then $old.links else $new.links end)
+          });
         (.[0] | map({key: .id, value: .}) | from_entries) as $old_map
         | (.[1] | map({key: .id, value: .}) | from_entries) as $new_map
-        | ($old_map | keys_unsorted) as $old_keys
         | reduce ($new_map | to_entries[]) as $e (
             {map: $old_map, added: 0, updated: 0};
             if (.map | has($e.key)) then
@@ -378,15 +400,305 @@ fetch_github() {
   echo "github-changelog: $total_records total ($with_body with body)"
 }
 
+fetch_github_releases() {
+  local source="$1"
+  local repo="$2"
+  local min_daily="$3"
+  local min_backfill="$4"
+  local tag_mode="$5"
+  local dir="$tmp/gh-$source"
+  mkdir -p "$dir"
+
+  local max_pages=1
+  if [[ "$backfill" == "--backfill" ]]; then
+    # GitHub Releases REST API caps pagination at 1,000 items (10 pages x 100).
+    max_pages=10
+  fi
+
+  local page out count
+  for page in $(seq 1 "$max_pages"); do
+    out="$dir/page-$(printf '%02d' "$page").json"
+    gh_api_get "https://api.github.com/repos/$repo/releases?per_page=100&page=$page" >"$out"
+    count="$(jq 'length' "$out")"
+    [[ "$count" -eq 100 ]] || break
+  done
+
+  jq -L "$tmp" -cs --arg source "$source" --arg mode "$tag_mode" '
+    include "lib";
+    [.[][]]
+    | map(select((.draft | not) and (.prerelease | not)))
+    | unique_by(.html_url)[]
+    | (.html_url | norm_url) as $url
+    | (.body // "") as $body
+    | (if (.name // "") == "" then .tag_name else .name end) as $raw_title
+    | (
+        if $mode == "rust" then
+          (["rust"] + [$body | scan("(?m)^##\\s+([^\\r\\n]+)") | .[0] | ascii_downcase | gsub("[^a-z0-9]+"; "-") | gsub("^-|-$"; "") | select(. != "")])
+        elif $mode == "svelte" then
+          ["svelte"]
+        elif $mode == "sveltekit" then
+          (
+            if (.tag_name | startswith("@sveltejs/")) then
+              (.tag_name | sub("^@sveltejs/"; "") | split("@")[0])
+            else
+              (.tag_name | split("@")[0])
+            end
+          ) as $pkg
+          | ["sveltekit", $pkg]
+        else
+          [$mode]
+        end
+        | map(select(. != "")) | unique
+      ) as $tags
+    | {
+        id: $url,
+        source: $source,
+        date: ((.published_at // .created_at)[:10]),
+        title: ($raw_title | clean_text),
+        url: $url,
+        tags: $tags,
+        text: ($body | clean_markdown),
+        links: ($body | extract_links)
+      }
+  ' "$dir"/*.json >"$tmp/$source-incoming.jsonl"
+
+  local got min_expected="$min_daily"
+  [[ "$backfill" != "--backfill" ]] || min_expected="$min_backfill"
+  got="$(wc -l <"$tmp/$source-incoming.jsonl" | tr -d ' ')"
+  if [[ "$got" -lt "$min_expected" ]]; then
+    echo "$source: canary failed — got $got releases (expected >= $min_expected)" >&2
+    return 1
+  fi
+
+  merge_source "$source" "$tmp/$source-incoming.jsonl"
+}
+
+fetch_cargo_changelog() {
+  local html="$tmp/cargo-changelog.html"
+  curl_get 'https://doc.rust-lang.org/stable/cargo/CHANGELOG.html' >"$html"
+
+  jq -L "$tmp" -Rsc '
+    include "lib";
+    (capture("<main>(?<m>[\\s\\S]*?)</main>").m)
+    | split("<h2 id=\"cargo-")[1:][]
+    | capture("^(?<anchor>[^\"]+)\"><a[^>]*>Cargo (?<ver>[0-9]+\\.[0-9]+(?:\\.[0-9]+)?) \\((?<date>[0-9]{4}-[0-9]{2}-[0-9]{2})\\)</a></h2>(?<body>[\\s\\S]*)$")
+    | ("https://doc.rust-lang.org/stable/cargo/CHANGELOG.html#cargo-" + .anchor) as $url
+    | (["cargo"] + [.body | scan("<h3[^>]*><a[^>]*>(?<h>[^<]+)</a></h3>") | .[0] | ascii_downcase | gsub("[^a-z0-9]+"; "-") | gsub("^-|-$"; "") | select(. != "")]) as $tags
+    | {
+        id: $url,
+        source: "cargo-changelog",
+        date: .date,
+        title: ("Cargo " + .ver),
+        url: $url,
+        tags: ($tags | unique),
+        text: (.body | strip_html),
+        links: (.body | extract_links)
+      }
+  ' "$html" >"$tmp/cargo-incoming.jsonl"
+
+  local count
+  count="$(wc -l <"$tmp/cargo-incoming.jsonl" | tr -d ' ')"
+  if [[ "$count" -lt 60 ]]; then
+    echo "cargo-changelog: canary failed — got $count releases (expected >= 60)" >&2
+    return 1
+  fi
+
+  merge_source cargo-changelog "$tmp/cargo-incoming.jsonl"
+}
+
+fetch_rustup_changelog() {
+  local md="$tmp/rustup-changelog.md"
+  curl_get 'https://raw.githubusercontent.com/rust-lang/rustup/stable/CHANGELOG.md' >"$md"
+
+  jq -L "$tmp" -Rsc '
+    include "lib";
+    ("\n" + .)
+    | split("\n## [")[1:][]
+    | capture("^(?<ver>[0-9]+\\.[0-9]+\\.[0-9]+)\\] - (?<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[^\\n]*\\n(?<body>[\\s\\S]*)$")
+    | ("https://github.com/rust-lang/rustup/releases/tag/" + .ver) as $url
+    | (.body | gsub("(?m)^\\[[^\\]]+\\]:\\s+https?://[^\\n]+\\n?"; "")) as $clean_body
+    | {
+        id: $url,
+        source: "rustup-changelog",
+        date: .date,
+        title: ("rustup " + .ver),
+        url: $url,
+        tags: ["rustup"],
+        text: ($clean_body | clean_text),
+        links: (.body | extract_links)
+      }
+  ' "$md" >"$tmp/rustup-incoming.jsonl"
+
+  local count
+  count="$(wc -l <"$tmp/rustup-incoming.jsonl" | tr -d ' ')"
+  if [[ "$count" -lt 50 ]]; then
+    echo "rustup-changelog: canary failed — got $count releases (expected >= 50)" >&2
+    return 1
+  fi
+
+  merge_source rustup-changelog "$tmp/rustup-incoming.jsonl"
+}
+
+fetch_rust_blog() {
+  if [[ "$backfill" == "--backfill" ]]; then
+    local tar="$tmp/rust-blog.tar.gz"
+    local dir="$tmp/rust-blog"
+    mkdir -p "$dir"
+    curl_get 'https://github.com/rust-lang/blog.rust-lang.org/archive/refs/heads/main.tar.gz' >"$tar"
+    tar -xzf "$tar" -C "$dir" --strip-components=1
+
+    local incoming="$tmp/rust-blog-incoming.jsonl"
+    : >"$incoming"
+
+    local f fm_json body_file
+    while IFS= read -r f; do
+      # Extract TOML frontmatter between the first two +++ lines and the markdown body.
+      awk '
+        BEGIN { state = 0 }
+        /^\+\+\+[[:space:]]*$/ { state++; next }
+        state == 1 { print > fm }
+        state >= 2 { print > body }
+      ' fm="$tmp/rb-fm.toml" body="$tmp/rb-body.md" "$f"
+
+      [[ -s "$tmp/rb-fm.toml" ]] || continue
+      if ! fm_json="$(yq -p toml -o json '.' "$tmp/rb-fm.toml" 2>/dev/null)"; then
+        continue
+      fi
+
+      body_file="$tmp/rb-body.md"
+      [[ -f "$body_file" ]] || : >"$body_file"
+
+      jq -L "$tmp" -Rsc --argjson fm "$fm_json" --arg file "$(basename "$f")" '
+        include "lib";
+        ($fm.path // "") as $path
+        | (
+            if ($path | test("^[0-9]{4}/[0-9]{2}/[0-9]{2}/")) then
+              ($path | capture("^(?<y>[0-9]{4})/(?<m>[0-9]{2})/(?<d>[0-9]{2})/"))
+              | "\(.y)-\(.m)-\(.d)"
+            elif (($fm.date // "" | tostring) | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}")) then
+              ($fm.date | tostring)[:10]
+            else
+              ""
+            end
+          ) as $date
+        | select($date != "" and $path != "" and ($fm.title // "") != "")
+        | ("https://blog.rust-lang.org/" + ($path | sub("^/"; "") | sub("/$"; "")) + "/" | norm_url) as $url
+        | (["rust-blog"] + ($fm.taxonomies.tags // [] | map(tostring | ascii_downcase))) as $tags
+        | {
+            id: $url,
+            source: "rust-blog",
+            date: $date,
+            title: ($fm.title | tostring | clean_text),
+            url: $url,
+            tags: ($tags | unique),
+            text: (clean_markdown),
+            links: (extract_links)
+          }
+      ' "$body_file" >>"$incoming"
+      rm -f "$tmp/rb-fm.toml" "$tmp/rb-body.md"
+    done < <(find "$dir/content" -maxdepth 2 -name '*.md' ! -name '_index.md' ! -path '*/inside-rust/*' | sort)
+
+    local count
+    count="$(wc -l <"$incoming" | tr -d ' ')"
+    if [[ "$count" -lt 300 ]]; then
+      echo "rust-blog: backfill canary failed — got $count posts (expected >= 300)" >&2
+      return 1
+    fi
+
+    merge_source rust-blog "$incoming"
+  else
+    local xml="$tmp/rust-blog.xml"
+    curl_get 'https://blog.rust-lang.org/feed.xml' >"$xml"
+
+    yq -p xml -o json '.feed.entry' "$xml" | jq -L "$tmp" -c '
+      include "lib";
+      (if type == "array" then . else [.] end)[]
+      | ((.id // "") | sub("/?$"; "/") | norm_url) as $url
+      | (if (.content | type) == "object" then (.content["+content"] // "") else (.content // "") end) as $body
+      | {
+          id: $url,
+          source: "rust-blog",
+          date: ((.published // .updated)[:10]),
+          title: ((.title // "") | tostring | clean_text),
+          url: $url,
+          tags: ["rust-blog"],
+          text: ($body | strip_html),
+          links: ($body | extract_links)
+        }
+    ' >"$tmp/rust-blog-incoming.jsonl"
+
+    local count
+    count="$(wc -l <"$tmp/rust-blog-incoming.jsonl" | tr -d ' ')"
+    if [[ "$count" -lt 5 ]]; then
+      echo "rust-blog: canary failed — got $count posts (expected >= 5)" >&2
+      return 1
+    fi
+
+    merge_source rust-blog "$tmp/rust-blog-incoming.jsonl"
+  fi
+}
+
+fetch_svelte_blog() {
+  local xml="$tmp/svelte-blog.xml"
+  curl_get 'https://svelte.dev/blog/rss.xml' >"$xml"
+
+  yq -p xml -o json '.rss.channel.item' "$xml" | jq -L "$tmp" -c '
+    include "lib";
+    .[]
+    | (.description // "") as $desc
+    | ($desc | gsub("href=\"/"; "href=\"https://svelte.dev/")) as $desc_abs
+    | (.link | norm_url) as $url
+    | ((.title // "") | clean_text) as $title
+    | (["svelte-blog"] + (if ($title | test("What.?s new in Svelte"; "i")) then ["whats-new"] else [] end)) as $tags
+    | {
+        id: $url,
+        source: "svelte-blog",
+        date: (.pubDate | sub(" (GMT|[+-][0-9]{4})$"; "") | strptime("%a, %d %b %Y %H:%M:%S") | strftime("%Y-%m-%d")),
+        title: $title,
+        url: $url,
+        tags: ($tags | unique),
+        text: ($desc | strip_html),
+        links: ($desc_abs | extract_links)
+      }
+  ' >"$tmp/svelte-blog-incoming.jsonl"
+
+  local count
+  count="$(wc -l <"$tmp/svelte-blog-incoming.jsonl" | tr -d ' ')"
+  if [[ "$count" -lt 80 ]]; then
+    echo "svelte-blog: canary failed — got $count posts (expected >= 80)" >&2
+    return 1
+  fi
+
+  merge_source svelte-blog "$tmp/svelte-blog-incoming.jsonl"
+}
+
 case "$target" in
 all)
   fetch_aws
   fetch_cloudflare
   fetch_github
+  fetch_github_releases runs-on-releases runs-on/runs-on 50 70 runs-on
+  fetch_github_releases runs-on-action-releases runs-on/action 10 12 runs-on-action
+  fetch_github_releases rust-releases rust-lang/rust 50 100 rust
+  fetch_cargo_changelog
+  fetch_rustup_changelog
+  fetch_rust_blog
+  fetch_svelte_blog
+  fetch_github_releases svelte-releases sveltejs/svelte 50 300 svelte
+  fetch_github_releases sveltekit-releases sveltejs/kit 50 500 sveltekit
   ;;
 aws-whats-new) fetch_aws ;;
 cloudflare-changelog) fetch_cloudflare ;;
 github-changelog) fetch_github ;;
+runs-on-releases) fetch_github_releases runs-on-releases runs-on/runs-on 50 70 runs-on ;;
+runs-on-action-releases) fetch_github_releases runs-on-action-releases runs-on/action 10 12 runs-on-action ;;
+rust-releases) fetch_github_releases rust-releases rust-lang/rust 50 100 rust ;;
+cargo-changelog) fetch_cargo_changelog ;;
+rustup-changelog) fetch_rustup_changelog ;;
+rust-blog) fetch_rust_blog ;;
+svelte-blog) fetch_svelte_blog ;;
+svelte-releases) fetch_github_releases svelte-releases sveltejs/svelte 50 300 svelte ;;
+sveltekit-releases) fetch_github_releases sveltekit-releases sveltejs/kit 50 500 sveltekit ;;
 *)
   echo "unknown source: $target" >&2
   exit 2
